@@ -73,6 +73,15 @@ func main() {
 		if err := installContextReorder(*dataDir); err != nil {
 			log.Printf("跨提交上下文调频安装失败（继续）: %v", err)
 		}
+		if err := installEnSpacer(*dataDir); err != nil {
+			log.Printf("英文自动空格安装失败（继续）: %v", err)
+		}
+		if err := installEnKeepFilter(*dataDir); err != nil {
+			log.Printf("英文词保位过滤器安装失败（继续）: %v", err)
+		}
+		if err := patchEnSpacerSaveOption(*dataDir); err != nil {
+			log.Printf("en_spacer 开关记忆失败（继续）: %v", err)
+		}
 		if err := patchSyllablePrefixAbbrev(*dataDir); err != nil {
 			log.Printf("音节前缀规则补丁失败（继续）: %v", err)
 		}
@@ -97,7 +106,10 @@ func main() {
 			log.Printf("用户积累词库补丁合入失败（继续预编译）: %v", err)
 		}
 		if err := mergePlaceWeightPatch(*dataDir); err != nil {
-			log.Printf("地名权重提升补丁合入失败（继续预编译）: %v", err)
+			log.Printf("地名权重提升补丁失败（继续预编译）: %v", err)
+		}
+		if err := installTradeEnglishDictPatch(*dataDir); err != nil {
+			log.Printf("外贸英文词典补丁失败（继续预编译）: %v", err)
 		}
 		if err := patchDemoteJunk(*dataDir); err != nil {
 			log.Printf("速朽热词降权失败（继续预编译）: %v", err)
@@ -1161,4 +1173,286 @@ func normalizeYamlMtimes(dataDir string) error {
 	}
 	fmt.Println("[prebuild] yaml mtimes normalized:", count, "file(s)")
 	return nil
+}
+
+// installEnSpacer 安装英文词间自动空格（2026-11-30, A 档中英混输）：
+//  1. 拷 patches/moqi_en_spacer.lua → <data>/lua/（开关 en_spacer 门控，默认
+//     关，关闭时过滤器原样直通，中文链路零影响；仅英文词→英文词补前导空格，
+//     中英边界不补——用户定调"中文一般不加空格，只有英文有这个诉求"）；
+//  2. rime_frost*.schema.yaml switches 追加 en_spacer 开关（不设 reset：经
+//     patchEnSpacerSaveOption 进 save_options 后拨动即持久）；
+//  3. filters 链尾（context_reorder*F 之后）追加挂载。
+// 幂等：lua 内容一致且 switch/filter 两 marker 已挂载则跳过。
+func installEnSpacer(dataDir string) error {
+	src := filepath.Join("input_methods", "rime", "patches", "moqi_en_spacer.lua")
+	body, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	dst := filepath.Join(dataDir, "lua", "moqi_en_spacer.lua")
+	if cur, err := os.ReadFile(dst); err != nil || string(cur) != string(body) {
+		if err := os.WriteFile(dst, body, 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("[prebuild] en-spacer lua installed -> %s\n", dst)
+	}
+	const switchMarker = "- name: en_spacer"
+	const switchAnchor = "- name: pin_cand"
+	const filterMarker = "lua_filter@*moqi_en_spacer"
+	const filterAnchor = "- lua_filter@*context_reorder*F"
+	matches, _ := filepath.Glob(filepath.Join(dataDir, "rime_frost*.schema.yaml"))
+	switchPatched, filterPatched := 0, 0
+	for _, schema := range matches {
+		b, err := os.ReadFile(schema)
+		if err != nil {
+			continue
+		}
+		text := string(b)
+		if strings.Contains(text, switchMarker) && strings.Contains(text, filterMarker) {
+			continue
+		}
+		lines := strings.Split(text, "\n")
+		dirty := false
+		for i, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			// 开关：挂在 pin_cand 开关块（- name: pin_cand 后第一个 states 行）之后
+			if !strings.Contains(text, switchMarker) && strings.HasPrefix(trimmed, switchAnchor) {
+				// 找本开关块的 states 行（下一非空行）
+				for j := i + 1; j < len(lines); j++ {
+					trimmedJ := strings.TrimSpace(lines[j])
+					if trimmedJ == "" {
+						continue
+					}
+					if strings.HasPrefix(trimmedJ, "states:") {
+						indent := lines[j][:len(lines[j])-len(strings.TrimLeft(lines[j], " \t"))]
+						lines[j] = lines[j] + "\n" + indent[:max(0, len(indent)-2)] + "- name: en_spacer  # 英文连打自动补空格（moqi 打包期；默认关）\n" + indent + "states: [ 英文空格关, 英文空格开 ]"
+						switchPatched++
+						dirty = true
+					}
+					break
+				}
+			}
+			// 过滤器：挂在 context_reorder*F 之后（该补丁失败时退挂 uniquifier 后）
+			filtAnchorHit := strings.HasPrefix(trimmed, filterAnchor) ||
+				(!strings.Contains(text, filterAnchor) && strings.HasPrefix(trimmed, "- uniquifier"))
+			if !strings.Contains(text, filterMarker) && filtAnchorHit {
+				indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+				lines[i] = line + "\n" + indent + "- " + filterMarker + "  # 英文词间自动空格（开关 en_spacer，moqi 打包期）"
+				filterPatched++
+				dirty = true
+			}
+		}
+		if !dirty {
+			continue
+		}
+		if err := os.WriteFile(schema, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+			return err
+		}
+	}
+	if switchPatched > 0 || filterPatched > 0 {
+		fmt.Printf("[prebuild] en-spacer hooked: switches=%d filters=%d schema(s)\n", switchPatched, filterPatched)
+	}
+	return nil
+}
+
+// patchEnSpacerSaveOption default.yaml 的 switcher/save_options 追加 en_spacer：
+// switcher 菜单里拨动的开关只有进 save_options 才写 user.yaml
+// （switcher.cc RestoreSavedOptions 启动时回读），否则重启即丢。
+// 幂等：列表已有 en_spacer 跳过。
+func patchEnSpacerSaveOption(dataDir string) error {
+	path := filepath.Join(dataDir, "default.yaml")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(string(b), "- en_spacer") {
+		return nil
+	}
+	lines := strings.Split(string(b), "\n")
+	inSave := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "save_options:") {
+			inSave = true
+			continue
+		}
+		if inSave && trimmed != "" && !strings.HasPrefix(line, " ") {
+			break // save_options 块结束
+		}
+		if inSave && strings.HasPrefix(trimmed, "- pin_cand") {
+			indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+			lines[i] = line + "\n" + indent + "- en_spacer  # 英文连打自动补空格（moqi 打包期）"
+			break
+		}
+	}
+	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
+}
+
+// installEnKeepFilter 把 librime 的 C++ 过滤器 en_keep_filter 挂到**全拼方案**
+// rime_frost.schema.yaml 的 filters 链尾（moqi_en_spacer 之后）。
+// 只挂全拼（2026-12-01 审查定案）：双拼方案同样开着 melt_eng，而双拼的两键码/
+// 四键词码大量撞英文单词（小鹤实测 so=所、go=国、if=陈、dome=多么），英文
+// 候选优先会直接抢走单字首选；五笔/音形没有英文翻译器本就不受影响。
+// 过滤器自身也带同一道 schema 守卫（运行时第二道锁）。其他 rime_frost* 方案上
+// 若残留旧挂钩（历史上曾全系挂载），在此摘除。
+// 语义（试用期口径，用户 2026-12-01 试用中）：输入像英文（纯字母 >=2、不像
+// 拼音；两字母只认词典精确词）时英文候选领先，补全家族整组上浮，上一帧领先
+// 的词在输入延长时保持领先（comfort→comfortable 平滑交接）。实现在
+// librime/src/rime/gear/en_keep_filter.cc（分页前运行；daemon 重排层只收得到
+// 第 1 页，窗口外的英文词够不着）。
+// 不动 melt_eng 权重：托管补丁 0.01 是中文保护线（0.01→1.0/2.0 劫持短混拼码，
+// 配对 A/B d3 −0.65 超守卫线）。
+// 幂等：已挂载跳过；旧 lua 原型行就地替换并删掉 lua 文件。
+func installEnKeepFilter(dataDir string) error {
+	const marker = "- en_keep_filter"
+	const legacy = "lua_filter@*moqi_en_promote"
+	const anchor = "- lua_filter@*moqi_en_spacer"
+	const hook = "  # 英文候选优先+补全家族（分页前，librime C++，仅全拼方案；moqi 打包期）"
+	const fullPinyin = "rime_frost.schema.yaml"
+	matches, _ := filepath.Glob(filepath.Join(dataDir, "rime_frost*.schema.yaml"))
+	patched := 0
+	for _, schema := range matches {
+		if filepath.Base(schema) != fullPinyin {
+			// 非全拼方案：只做摘除，不挂载。
+			if err := stripLines(schema, func(trimmed string) bool {
+				return strings.HasPrefix(trimmed, marker) ||
+					strings.HasPrefix(trimmed, "- "+legacy)
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+		b, err := os.ReadFile(schema)
+		if err != nil {
+			continue
+		}
+		text := string(b)
+		lines := strings.Split(text, "\n")
+		dirty := false
+		// 第一遍：旧 lua 原型行就地换成 C++ 过滤器（同位置）。
+		for i, line := range lines {
+			if strings.HasPrefix(strings.TrimSpace(line), "- "+legacy) {
+				indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+				lines[i] = indent + marker + hook
+				patched++
+				dirty = true
+			}
+		}
+		// 第二遍：仍无挂载才插入（锚点=en_spacer 之后，缺失时退挂 uniquifier 后）。
+		text = strings.Join(lines, "\n")
+		if !strings.Contains(text, marker) {
+			for i, line := range lines {
+				trimmed := strings.TrimSpace(line)
+				hit := strings.HasPrefix(trimmed, anchor) ||
+					(!strings.Contains(text, anchor) && strings.HasPrefix(trimmed, "- uniquifier"))
+				if !hit {
+					continue
+				}
+				indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+				lines[i] = line + "\n" + indent + marker + hook
+				patched++
+				dirty = true
+				break
+			}
+		}
+		if !dirty {
+			continue
+		}
+		if err := os.WriteFile(schema, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+			return err
+		}
+	}
+	// lua 原型退役。
+	if legacyLua := filepath.Join(dataDir, "lua", "moqi_en_promote.lua"); fileExists(legacyLua) {
+		_ = os.Remove(legacyLua)
+	}
+	if patched > 0 {
+		fmt.Printf("[prebuild] en-keep filter hooked into %d schema(s)\n", patched)
+	}
+	return hookRawSpacer(dataDir, matches)
+}
+
+// stripLines 删除文件里谓词命中的行（按去首尾空白后的文本判断）；没有命中
+// 就不写盘，保持 mtime 不变。
+func stripLines(path string, hit func(trimmed string) bool) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(b), "\n")
+	kept := make([]string, 0, len(lines))
+	removed := 0
+	for _, line := range lines {
+		if hit(strings.TrimSpace(line)) {
+			removed++
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if removed == 0 {
+		return nil
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(kept, "\n")), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("[prebuild] en-keep filter removed from %s (%d line(s))\n",
+		filepath.Base(path), removed)
+	return nil
+}
+
+// hookRawSpacer 把 librime 处理器 en_raw_spacer 挂到 rime_frost 全系 schema 的
+// processors 链（ascii_composer 之后）：回车原码上屏时按 en_spacer 开关补前导
+// 空格，让词典缺词与候选词体验一致。须排在 express_editor 之前才能先接到
+// Return。全系都挂是安全的：它只在开关开、组字是纯字母、上一提交是英文词、
+// 且按的是回车时才动作，不碰候选排序（双拼方案里也是如此）。
+// 幂等：已挂载跳过。
+func hookRawSpacer(dataDir string, matches []string) error {
+	const marker = "- en_raw_spacer"
+	const anchor = "- ascii_composer"
+	patched := 0
+	for _, schema := range matches {
+		b, err := os.ReadFile(schema)
+		if err != nil {
+			continue
+		}
+		text := string(b)
+		if strings.Contains(text, marker) {
+			continue
+		}
+		lines := strings.Split(text, "\n")
+		inProcessors := false
+		inserted := false
+		for i, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "processors:") {
+				inProcessors = true
+				continue
+			}
+			if inProcessors && trimmed != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+				break // 离开 processors 块
+			}
+			if inProcessors && strings.HasPrefix(trimmed, anchor) {
+				indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+				lines[i] = line + "\n" + indent + "- en_raw_spacer  # 回车原码上屏补空格（开关 en_spacer，moqi 打包期）"
+				inserted = true
+				patched++
+				break
+			}
+		}
+		if !inserted {
+			continue
+		}
+		if err := os.WriteFile(schema, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+			return err
+		}
+	}
+	if patched > 0 {
+		fmt.Printf("[prebuild] en-raw-spacer processor hooked into %d schema(s)\n", patched)
+	}
+	return nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
