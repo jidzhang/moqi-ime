@@ -52,3 +52,6 @@ tools/gram-train/*.gram
 tools/gram-train/*.txt
 tools/gram-train/users/
 tools/gram-train/users/
+
+# 引擎 dll 不入库（2026-12-05）：与 x86 同走 rime-dll-assets 版本化资产
+input_methods/rime/rime.dll
